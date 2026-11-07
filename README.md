@@ -64,32 +64,36 @@
 
 ## 这个工具做什么
 
-**v1.2.0 起：双击就是「一键修到好」** —— 诊断后若相机不在场，自动跑完整修复阶梯，
-中途任何一步把相机救回来就立刻停手。
+**v1.3.0 起：双击就是「一键修到好」** —— 诊断后若相机不在场，自动跑完整修复阶梯，
+新增 **USB 单端口 power-cycle** 与 3 轮自适应重试；中途任何一步把相机救回来就立刻停手。
 
 ```
 CamFix.exe              一键：诊断 → 不在场则自动深度修复(正常时免 UAC、不打扰)
 CamFix.exe --diag       只诊断,免管理员
 CamFix.exe --status     单行状态输出(供脚本调用)
 CamFix.exe --recover    只重启相机设备(恢复画质)
-CamFix.exe --deep       强制深度修复(即使相机在位也跑一遍阶梯)
+CamFix.exe --deep       强制深度修复(即使相机在位也跑一遍阶梯,3 轮重试)
 CamFix.exe --repair     完整修复: 注册表备份 + 设备级参数 + 全局 hub 开关 + 电源计划 + 重启
 CamFix.exe --restore    回滚到最近一次 backup\*.reg
 CamFix.exe --auto       静默自检(供开机自启),异常才弹窗
 ```
 
-**深度修复阶梯（v1.2.0 新增，`--deep` / 相机不在场时自动触发）**
+**深度修复阶梯（v1.3.0，`--deep` / 相机不在场时自动触发）**
 
 | # | 动作 | 命中即停 |
 |---|---|---|
 | 1 | 清掉相机全部「幽灵」节点（从 `Enum\USB\VID_174F&PID_1820*` 挖实例 ID） | ↓ |
 | 2 | 清掉 `VID_0000&PID_0002`「设备描述符请求失败」占位节点 | ↓ |
 | 3 | `pnputil /scan-devices` 重新扫描 | ✅ |
-| 4 | 重启相机所在 USB 根集线器 | ✅ |
-| 5 | 循环 **xHCI 控制器**（按硬件 ID `PCI\CC_0C0330` 判定，整条 USB 链路重新枚举） | — |
+| 4 | **USB 单端口 power-cycle**：从占位节点的 `Port_#0001.Hub_#0004` 反查父根集线器和端口，用 `IOCTL_USB_HUB_CYCLE_PORT` 复位这一根端口（v1.3 核心新增） | ✅ |
+| 5 | 重启相机所在 USB 根集线器 | ✅ |
+| 6 | 只循环相机所在那颗 **xHCI 控制器**；定位失败才回退到全部控制器 | ✅ |
 
-> ⚠️ **深度修复只动设备枚举，绝不修改任何电源设置** —— 不碰 S0 / 现代待机 / 睡眠 / 休眠 / WOL，
-> 因此不会影响 ToDesk 之类的远程开机功能。
+每一步后都等待设备重新枚举，并且**必须格式档位恢复到 ≥5 档且含 1080p 才算成功**；
+一轮没成会自动做第 2、3 轮，而不是第一次失败就下结论。
+
+> ⚠️ **深度修复只动设备枚举与目标 USB 端口，绝不修改任何电源设置** —— 不碰 S0 / 现代待机 / 睡眠 / 休眠 / WOL，
+> 因此不会影响 ToDesk 之类的远程开机功能。第 6 步在极端情况下仍可能让该控制器上的外接 USB 设备短暂断连。
 
 诊断项(**全部语言无关**,不解析任何本地化文本):
 
@@ -98,6 +102,7 @@ CamFix.exe --auto       静默自检(供开机自启),异常才弹窗
 3. USB 选择性暂停是否被复位成「启用」(PowrProf API)
 4. 全局 hub 开关 `USBHUB3` / `usbhub` 的 `DisableSelectiveSuspend`
 5. **DRIPS 事件统计**:读 System 日志里 ID 196/205 近 24h 的次数(`EvtQuery`)
+6. **描述符失败节点定位**:父根集线器、`LocationInformation` 端口号、端口复位接口可用性
 
 ---
 
@@ -131,6 +136,8 @@ mingw32-make
 | `IAMStreamConfig` 挂在**输出引脚**上,不在滤波器本体 | 先 `EnumPins` 找 `PINDIR_OUTPUT` 再 `QueryInterface` |
 | `Pause()` 在非交互环境永久挂起并锁住 exe | `GetConsoleMode(stdin)` 判定,非控制台直接返回 |
 | 只设 `cell.width` 的表格会被内容撑宽 | OOXML 里要同时写 `tblW` + `tblLayout=fixed` + `tblGrid/gridCol` |
+| 直接重启根集线器/xHCI 对「描述符请求失败」常常无效 | v1.3 先用 `IOCTL_USB_HUB_CYCLE_PORT` 对目标端口做 power-cycle，再逐级升级到 hub / xHCI |
+| `IOCTL_USB_HUB_CYCLE_PORT` 定义依赖 `CTL_CODE` | 需先包含 `winioctl.h`，再包含 `usbiodef.h` / `usbioctl.h` |
 
 ---
 
@@ -152,6 +159,7 @@ mingw32-make
 
 | 版本 | 变更 |
 |---|---|
+| 1.3.0 | 新增 USB 单端口 power-cycle（`IOCTL_USB_HUB_CYCLE_PORT`）；从描述符失败节点自动反查父 hub/端口；深度修复改为 3 轮自适应；只循环目标 xHCI；必须格式档位恢复才算成功；诊断/`--status` 增加 `badnode`/`port`；失败提示不再武断判定硬件损坏 |
 | 1.2.1 | 修复 xHCI 控制器识别（`PCI\CC_0C0330` 在**兼容 ID** 里，此前误查硬件 ID 导致最后一招被跳过）；深修失败时补充"设备通电但答不出描述符"的定性输出 |
 | 1.2.0 | 深度修复集成进默认动作：相机不在场时自动跑「清幽灵节点 → 清占位坏节点 → 重扫 → 重启根集线器 → 循环 xHCI」阶梯；新增 `--deep` |
 | 1.1.0 | 新增 `--help` / `--version` / `--status` / `--auto`、DRIPS 事件统计、日志轮转、恢复重试 |

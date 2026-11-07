@@ -36,6 +36,10 @@
 #include <setupapi.h>
 #include <cfgmgr32.h>
 #include <initguid.h>
+#include <winioctl.h>
+#include <usbiodef.h>
+#include <usbioctl.h>
+#include <devpkey.h>
 #include <dshow.h>
 #include <winevt.h>
 #include <cstdlib>
@@ -43,6 +47,7 @@
 #include <vector>
 #include <cstdarg>
 #include <cstdio>
+#include <cwctype>
 
 // 相机设备安装类 {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
 DEFINE_GUID(GUID_DEVCLASS_CAMERA_LOCAL,
@@ -59,7 +64,6 @@ static const wchar_t* kCamFriendly = L"Integrated Camera";
 static const wchar_t* kSvcUsbHub3  = L"SYSTEM\\CurrentControlSet\\Services\\USBHUB3";
 static const wchar_t* kSvcUsbHub   = L"SYSTEM\\CurrentControlSet\\Services\\usbhub";
 static const wchar_t* kEnumUsb     = L"SYSTEM\\CurrentControlSet\\Enum\\USB";
-static const wchar_t* kRootHubHint = L"USB\\ROOT_HUB30";
 
 // ---------------- 输出(宽字符, 避开 %s 窄串坑) ----------------
 static HANDLE g_out = INVALID_HANDLE_VALUE;
@@ -233,6 +237,10 @@ static FmtInfo QueryFormats() {
     FmtInfo r;
     // COM 可能已被本线程初始化过, 用 RPC_E_CHANGED_MODE 容忍
     HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    struct CoInitGuard {
+        bool active;
+        ~CoInitGuard() { if (active) CoUninitialize(); }
+    } coGuard{hrInit == S_OK || hrInit == S_FALSE};
     ICreateDevEnum* pEnum = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER,
                                   IID_ICreateDevEnum, (void**)&pEnum);
@@ -292,7 +300,6 @@ static FmtInfo QueryFormats() {
     pMon->Release();
     pEnum->Release();
     if (matched == 0) { r.count = 0; r.note = L"DirectShow 里找不到 Integrated Camera"; r.bindFail = true; }
-    if (hrInit == S_OK || hrInit == S_FALSE) CoUninitialize();
     return r;
 }
 
@@ -435,10 +442,15 @@ static bool RunHidden(const std::wstring& cmd, DWORD timeoutMs = 30000) {
     std::vector<wchar_t> buf(cmd.begin(), cmd.end()); buf.push_back(0);
     if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
                         nullptr, nullptr, &si, &pi)) return false;
-    WaitForSingleObject(pi.hProcess, timeoutMs);
+    DWORD wait = WaitForSingleObject(pi.hProcess, timeoutMs);
+    bool timedOut = (wait == WAIT_TIMEOUT);
+    if (timedOut) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+    }
     DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    return code == 0;
+    return !timedOut && code == 0;
 }
 
 // 从 Enum\USB\<hwid>\<inst> 收集完整设备实例 ID（含「幽灵」设备）
@@ -530,71 +542,564 @@ static bool CameraUsable() {
     return false;
 }
 
-// 深度修复阶梯：清幽灵节点 -> 重扫 -> 重启根集线器 -> 循环 xHCI 控制器
-// 硬约束：只动设备枚举，绝不修改任何电源设置（S0 / 睡眠 / 休眠 / WOL）
+// ============================================================
+// v1.3: USB 端口级恢复
+//   旧版只能「清节点 -> 重扫 -> 重启根集线器 -> 循环 xHCI」。
+//   但截图里的故障是「Port_#0001.Hub_#0004 描述符请求失败」：
+//   设备仍通电、端口还挂着，最有效的是对这一根端口做 power-cycle。
+//   本版新增：
+//     - 从描述符失败节点反查父根集线器 + 端口号
+//     - IOCTL_USB_HUB_CYCLE_PORT 端口复位
+//     - 只循环相机所在那一颗 xHCI，定位失败时才回退到全部 xHCI
+//     - 自适应等待 + 3 轮重试，并且必须格式档位恢复才算成功
+// ============================================================
+
+struct UsbBadNode {
+    std::wstring instanceId;
+    std::wstring parentId;
+    std::wstring location;
+    DWORD        port = 0;
+    ULONG        problem = 0;
+    bool         present = false;
+};
+
+static bool FindDeviceNode(const std::wstring& instanceId, DEVINST& devInst) {
+    HDEVINFO h = SetupDiGetClassDevsW(nullptr, nullptr, nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    SP_DEVINFO_DATA d{}; d.cbSize = sizeof(d);
+    bool ok = false;
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(h, i, &d); ++i) {
+        wchar_t id[512]{};
+        if (!SetupDiGetDeviceInstanceIdW(h, &d, id, 512, nullptr)) continue;
+        if (_wcsicmp(id, instanceId.c_str()) == 0) { devInst = d.DevInst; ok = true; break; }
+    }
+    SetupDiDestroyDeviceInfoList(h);
+    return ok;
+}
+
+static bool GetDeviceId(DEVINST devInst, std::wstring& id) {
+    wchar_t buf[512]{};
+    if (CM_Get_Device_IDW(devInst, buf, 512, 0) != CR_SUCCESS) return false;
+    id = buf;
+    return true;
+}
+
+static bool GetParentId(DEVINST child, std::wstring& parentId) {
+    DEVINST parent = 0;
+    if (CM_Get_Parent(&parent, child, 0) != CR_SUCCESS) return false;
+    return GetDeviceId(parent, parentId);
+}
+
+static std::wstring GetDevNodeStringProp(DEVINST devInst, const DEVPROPKEY* key) {
+    DEVPROPTYPE type = 0; ULONG bytes = 0;
+    CONFIGRET cr = CM_Get_DevNode_PropertyW(devInst, key, &type, nullptr, &bytes, 0);
+    if (cr != CR_BUFFER_SMALL && cr != CR_SUCCESS) return L"";
+    if (bytes < sizeof(wchar_t)) return L"";
+    std::vector<BYTE> buf(bytes + sizeof(wchar_t), 0);
+    if (CM_Get_DevNode_PropertyW(devInst, key, &type, buf.data(), &bytes, 0) != CR_SUCCESS)
+        return L"";
+    if (type != DEVPROP_TYPE_STRING) return L"";
+    return std::wstring(reinterpret_cast<const wchar_t*>(buf.data()));
+}
+
+static DWORD GetDevNodeDwordProp(DEVINST devInst, const DEVPROPKEY* key, DWORD fallback = 0) {
+    DEVPROPTYPE type = 0; DWORD val = 0; ULONG bytes = sizeof(val);
+    if (CM_Get_DevNode_PropertyW(devInst, key, &type, (PBYTE)&val, &bytes, 0) != CR_SUCCESS)
+        return fallback;
+    if (type != DEVPROP_TYPE_UINT32) return fallback;
+    return val;
+}
+
+// LocationInformation 形如 "Port_#0001.Hub_#0004"（与系统语言无关）
+static DWORD ParsePortFromLocation(const std::wstring& s) {
+    size_t p = s.find(L"Port_#");
+    if (p == std::wstring::npos) p = s.find(L"Port_");
+    if (p == std::wstring::npos) return 0;
+    p = s.find_first_of(L"0123456789", p);
+    if (p == std::wstring::npos) return 0;
+    return (DWORD)_wtoi(s.c_str() + p);
+}
+
+// 枚举「设备描述符请求失败」占位节点（含注册表里的幽灵节点）
+static std::vector<UsbBadNode> QueryDescriptorFailureNodes() {
+    std::vector<UsbBadNode> out;
+    for (const auto& id : EnumInstanceIds(L"VID_0000&PID_0002")) {
+        UsbBadNode n; n.instanceId = id;
+        DEVINST dev = 0;
+        if (FindDeviceNode(id, dev)) {
+            n.present = true;
+            ULONG status = 0;
+            CM_Get_DevNode_Status(&status, &n.problem, dev, 0);
+            GetParentId(dev, n.parentId);
+            n.location = GetDevNodeStringProp(dev, &DEVPKEY_Device_LocationInfo);
+            n.port = GetDevNodeDwordProp(dev, &DEVPKEY_Device_Address, 0);
+            if (n.port == 0) n.port = ParsePortFromLocation(n.location);
+        }
+        out.push_back(n);
+    }
+    return out;
+}
+
+static std::wstring RootHubAncestor(DEVINST dev) {
+    for (int depth = 0; depth < 12; ++depth) {
+        std::wstring id;
+        if (!GetDeviceId(dev, id)) return L"";
+        if (_wcsnicmp(id.c_str(), L"USB\\ROOT_HUB", 12) == 0) return id;
+        DEVINST parent = 0;
+        if (CM_Get_Parent(&parent, dev, 0) != CR_SUCCESS) return L"";
+        dev = parent;
+    }
+    return L"";
+}
+
+static std::wstring FindRootHubForRecovery() {
+    // 相机在位时，沿相机复合设备向上找根集线器
+    for (const auto& c : EnumCameras()) {
+        DEVINST dev = 0;
+        if (FindDeviceNode(c.instanceId, dev)) {
+            std::wstring hub = RootHubAncestor(dev);
+            if (!hub.empty()) return hub;
+        }
+    }
+    // 相机不在位时，用「描述符失败」占位节点所在端口反推
+    for (const auto& b : QueryDescriptorFailureNodes()) {
+        DEVINST dev = 0;
+        if (!FindDeviceNode(b.instanceId, dev)) continue;
+        std::wstring hub = RootHubAncestor(dev);
+        if (!hub.empty()) return hub;
+    }
+    return L"";
+}
+
+static std::wstring ControllerAncestor(const std::wstring& deviceId) {
+    DEVINST dev = 0;
+    if (!FindDeviceNode(deviceId, dev)) return L"";
+    for (int depth = 0; depth < 12; ++depth) {
+        std::wstring id;
+        if (!GetDeviceId(dev, id)) return L"";
+        if (_wcsnicmp(id.c_str(), L"PCI\\", 4) == 0) return id;
+        DEVINST parent = 0;
+        if (CM_Get_Parent(&parent, dev, 0) != CR_SUCCESS) return L"";
+        dev = parent;
+    }
+    return L"";
+}
+
+static std::wstring LowerInvariant(std::wstring s) {
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
+static std::wstring GetInterfaceStringProp(LPCWSTR path, const DEVPROPKEY* key) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        DEVPROPTYPE type = 0; ULONG bytes = 0;
+        CONFIGRET cr = CM_Get_Device_Interface_PropertyW(path, key, &type, nullptr, &bytes, 0);
+        if (cr != CR_BUFFER_SMALL && cr != CR_SUCCESS) return L"";
+        if (bytes < sizeof(wchar_t)) return L"";
+        std::vector<BYTE> buf(bytes + sizeof(wchar_t), 0);
+        cr = CM_Get_Device_Interface_PropertyW(path, key, &type, buf.data(), &bytes, 0);
+        if (cr == CR_SUCCESS && type == DEVPROP_TYPE_STRING)
+            return std::wstring(reinterpret_cast<const wchar_t*>(buf.data()));
+        if (cr != CR_BUFFER_SMALL) return L"";
+    }
+    return L"";
+}
+
+// 把 USB\ROOT_HUB30\5&... 映射到 \\?\USB#ROOT_HUB30#5&...#{...} 设备接口
+static bool FindHubInterface(const std::wstring& hubId, std::wstring& path) {
+    std::vector<wchar_t> buf;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ULONG len = 0;
+        if (CM_Get_Device_Interface_List_SizeW(&len, (LPGUID)&GUID_DEVINTERFACE_USB_HUB,
+                                               nullptr, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS)
+            return false;
+        if (len == 0) return false;
+        buf.assign(len + 2, 0);
+        CONFIGRET cr = CM_Get_Device_Interface_ListW((LPGUID)&GUID_DEVINTERFACE_USB_HUB, nullptr,
+                                                     buf.data(), (ULONG)buf.size(),
+                                                     CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+        if (cr == CR_SUCCESS) break;
+        if (cr != CR_BUFFER_SMALL || attempt == 1) return false;
+    }
+
+    std::wstring want = LowerInvariant(hubId);
+    for (auto& c : want) if (c == L'\\') c = L'#';
+    for (const wchar_t* p = buf.data(); *p; p += wcslen(p) + 1) {
+        std::wstring inst = GetInterfaceStringProp(p, &DEVPKEY_Device_InstanceId);
+        if (!inst.empty() && _wcsicmp(inst.c_str(), hubId.c_str()) == 0) { path = p; return true; }
+        // 属性读取失败时，只接受带 # 边界、完整匹配的实例 ID 片段
+        std::wstring probe = LowerInvariant(p);
+        std::wstring needle = L"#" + want + L"#";
+        if (probe.find(needle) != std::wstring::npos) { path = p; return true; }
+    }
+    return false;
+}
+
+// 对指定 hub 的指定端口做 USB power-cycle（等效拔插这一根线）
+static bool CycleUsbHubPort(const std::wstring& hubId, DWORD port, std::wstring& detail) {
+    if (port == 0 || port > 255) { detail = L"端口号超出有效范围"; return false; }
+    std::wstring path;
+    if (!FindHubInterface(hubId, path)) {
+        detail = L"找不到根集线器设备接口";
+        return false;
+    }
+
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        h = CreateFileW(path.c_str(), GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        wchar_t b[160];
+        _snwprintf(b, 159, L"打开 hub 失败 (Win32=%lu)", GetLastError());
+        detail = b;
+        return false;
+    }
+
+    USB_CYCLE_PORT_PARAMS p{};
+    p.ConnectionIndex = port;
+    DWORD bytes = 0;
+    BOOL ok = DeviceIoControl(h, IOCTL_USB_HUB_CYCLE_PORT,
+                              &p, sizeof(p), &p, sizeof(p), &bytes, nullptr);
+    DWORD err = GetLastError();
+    CloseHandle(h);
+    if (!ok) {
+        wchar_t b[192];
+        _snwprintf(b, 191, L"端口复位 IOCTL 失败 (Win32=%lu%s)",
+                   err, err == ERROR_INVALID_FUNCTION ? L"；驱动不支持此 IOCTL" : L"");
+        detail = b;
+        return false;
+    }
+    if (p.StatusReturned != 0) {
+        wchar_t b[128];
+        _snwprintf(b, 127, L"端口复位返回非零状态 0x%08lX", p.StatusReturned);
+        detail = b;
+        return false;
+    }
+    wchar_t b[96];
+    _snwprintf(b, 95, L"端口 %lu 已 power-cycle", port);
+    detail = b;
+    return true;
+}
+
+// ---- v1.3 健康状态区分：格式查询失败 ≠ 设备降级 ----
+enum CamHealthState { CAM_MISSING, CAM_NOT_STARTED, CAM_UNKNOWN, CAM_DEGRADED, CAM_HEALTHY };
+
+static CamHealthState QueryCameraHealth() {
+    auto cams = EnumCameras();
+    bool present = false, started = false;
+    for (const auto& c : cams) {
+        present = true;
+        if (c.started) started = true;
+    }
+    if (!present) return CAM_MISSING;
+    if (!started) return CAM_NOT_STARTED;
+    FmtInfo f = QueryFormats();
+    if (f.count < 0) return CAM_UNKNOWN;      // 查询失败，不能据此做破坏性动作
+    if (f.count >= 5 && f.has1080) return CAM_HEALTHY;
+    return CAM_DEGRADED;
+}
+
+static bool WaitForCameraStarted(int seconds) {
+    ULONGLONG end = GetTickCount64() + (ULONGLONG)seconds * 1000ULL;
+    for (;;) {
+        if (CameraUsable()) return true;
+        if (GetTickCount64() >= end) return false;
+        Sleep(800);
+    }
+}
+
+static bool ScanAndCheckCamera(int waitSec, CamHealthState& state) {
+    RunHidden(L"pnputil.exe /scan-devices");
+    if (!WaitForCameraStarted(waitSec)) {
+        state = QueryCameraHealth();
+        return state == CAM_HEALTHY;
+    }
+    state = QueryCameraHealth();
+    // 设备刚回来时 DirectShow 可能还没就绪，多给两次机会；查询失败不要误判为降级。
+    for (int i = 0; i < 2 && state == CAM_UNKNOWN; ++i) {
+        Sleep(1200);
+        state = QueryCameraHealth();
+    }
+    return state == CAM_HEALTHY;
+}
+
+// ---- 端口目标：只复位「相机所在的那一条根端口分支」 ----
+struct PortTarget {
+    std::wstring hubId;
+    DWORD        port = 0;
+    std::wstring location;
+    bool Valid() const { return !hubId.empty() && port > 0 && port <= 255; }
+};
+
+static bool IsRootHubId(const std::wstring& id) {
+    if (_wcsnicmp(id.c_str(), L"USB\\ROOT_HUB", 12) != 0) return false;
+    wchar_t c = id.size() > 12 ? id[12] : L'\0';
+    return c == L'\\' || iswdigit(c) != 0;
+}
+
+// 从某个设备向上走，找到其所在根集线器的顶层端口（地址取自根集线器的直接子设备）
+static bool GetRootPortTargetForDev(DEVINST dev, PortTarget& out) {
+    for (int depth = 0; depth < 12; ++depth) {
+        DEVINST parent = 0;
+        if (CM_Get_Parent(&parent, dev, 0) != CR_SUCCESS) return false;
+        std::wstring parentId;
+        if (!GetDeviceId(parent, parentId)) return false;
+        if (IsRootHubId(parentId)) {
+            out.hubId = parentId;
+            out.port = GetDevNodeDwordProp(dev, &DEVPKEY_Device_Address, 0);
+            out.location = GetDevNodeStringProp(dev, &DEVPKEY_Device_LocationInfo);
+            if (out.port == 0) out.port = ParsePortFromLocation(out.location);
+            return out.Valid();
+        }
+        dev = parent;
+    }
+    return false;
+}
+
+static bool SamePortTarget(const PortTarget& a, const PortTarget& b) {
+    return a.port == b.port && _wcsicmp(a.hubId.c_str(), b.hubId.c_str()) == 0;
+}
+
+// 优先用相机自己的设备链定位；相机不在场时，只有「唯一一个」在线描述符失败节点才采用。
+static bool FindRecoveryTarget(PortTarget& out) {
+    for (const auto& c : EnumCameras()) {
+        DEVINST dev = 0;
+        if (FindDeviceNode(c.instanceId, dev) && GetRootPortTargetForDev(dev, out))
+            return true;
+    }
+
+    std::vector<PortTarget> candidates;
+    for (const auto& b : QueryDescriptorFailureNodes()) {
+        if (!b.present) continue;
+        DEVINST dev = 0;
+        if (!FindDeviceNode(b.instanceId, dev)) continue;
+        PortTarget t;
+        if (!GetRootPortTargetForDev(dev, t)) continue;
+        bool dup = false;
+        for (const auto& e : candidates) if (SamePortTarget(e, t)) { dup = true; break; }
+        if (!dup) candidates.push_back(t);
+    }
+    if (candidates.size() == 1) { out = candidates[0]; return true; }
+    return false;
+}
+
+static std::wstring FindUniqueBadRootHub() {
+    std::vector<std::wstring> roots;
+    for (const auto& b : QueryDescriptorFailureNodes()) {
+        if (!b.present) continue;
+        DEVINST dev = 0;
+        if (!FindDeviceNode(b.instanceId, dev)) continue;
+        std::wstring root = RootHubAncestor(dev);
+        if (root.empty()) continue;
+        bool dup = false;
+        for (const auto& r : roots) if (_wcsicmp(r.c_str(), root.c_str()) == 0) { dup = true; break; }
+        if (!dup) roots.push_back(root);
+    }
+    return roots.size() == 1 ? roots[0] : L"";
+}
+
+static bool IsXhciControllerId(const std::wstring& id) {
+    for (const auto& x : FindXhciControllers())
+        if (_wcsicmp(x.c_str(), id.c_str()) == 0) return true;
+    return false;
+}
+
+// 安全地循环一颗 xHCI：禁用后必须确认重新启用，失败则明确告警。
+static bool CycleXhciSafely(const std::wstring& id, bool& leftDisabled) {
+    leftDisabled = false;
+    if (!IsXhciControllerId(id)) return false;
+    if (!SetDeviceEnabled(id, false)) return false;
+    Sleep(2500);
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (SetDeviceEnabled(id, true)) {
+            Sleep(1500);
+            return true;
+        }
+        RunHidden(L"pnputil.exe /enable-device \"" + id + L"\"");
+        Sleep(1500);
+    }
+    leftDisabled = true;
+    return false;
+}
+
+// 深度修复阶梯 v1.3：3 轮自适应；每轮都比上一轮多走一步，命中即停。
+// 硬约束：只动设备枚举，绝不修改任何电源设置（S0 / 睡眠 / 休眠 / WOL）。
 static bool DeepRepairLadder() {
     SetColor(C_HEAD); Line(L"");
-    Line(L"  ---------- 深度修复（只动设备枚举，不改电源） ----------");
+    Line(L"  ---------- 深度修复 v1.3（设备枚举 + USB 端口复位） ----------");
     SetColor(C_DEF);
 
-    // 1) 清掉相机的幽灵节点（含 MI_00 / MI_02 / MI_04 与复合设备本体）
-    int nCam = 0;
-    for (const auto& id : EnumInstanceIds(kCamIdPart)) {
-        if (RunHidden(L"pnputil.exe /remove-device \"" + id + L"\"")) {
-            Line(L"      移除 %ls", id.c_str());
-            nCam++;
+    const int kRounds = 3;
+    std::wstring lastHub;
+    PortTarget lastTarget;
+    bool haveLastTarget = false;
+
+    for (int round = 1; round <= kRounds; ++round) {
+        Line(L"");
+        SetColor(C_HEAD);
+        Line(L"  ── 第 %d/%d 轮 ──", round, kRounds);
+        SetColor(C_DEF);
+
+        auto badBefore = QueryDescriptorFailureNodes();
+        PortTarget target;
+        bool haveTarget = FindRecoveryTarget(target);
+        if (!haveTarget && haveLastTarget) { target = lastTarget; haveTarget = true; }
+        if (haveTarget) { lastTarget = target; haveLastTarget = true; }
+
+        std::wstring hub;
+        if (haveTarget) hub = target.hubId;
+        else {
+            // 相机在位时仍可用相机设备链找根集线器；否则只接受唯一的坏节点根集线器
+            for (const auto& c : EnumCameras()) {
+                DEVINST dev = 0;
+                if (FindDeviceNode(c.instanceId, dev)) {
+                    hub = RootHubAncestor(dev);
+                    if (!hub.empty()) break;
+                }
+            }
+            if (hub.empty()) hub = FindUniqueBadRootHub();
+            if (hub.empty()) hub = lastHub;
+            else lastHub = hub;
+        }
+        if (!hub.empty()) lastHub = hub;
+
+        if (!badBefore.empty()) {
+            const auto& b = badBefore.front();
+            Line(L"  发现描述符失败节点%s: %ls", b.present ? L"" : L"（历史/离线）", b.instanceId.c_str());
+            if (!b.parentId.empty()) Line(L"      父设备: %ls", b.parentId.c_str());
+            if (!b.location.empty()) Line(L"      端口位置: %ls", b.location.c_str());
+        } else {
+            Info(L"  本轮开始时没有描述符失败占位节点");
+        }
+
+        // 1) 清相机幽灵节点（含复合设备与 MI_00/02/04 接口）
+        int nCam = 0;
+        for (const auto& id : EnumInstanceIds(kCamIdPart)) {
+            if (RunHidden(L"pnputil.exe /remove-device \"" + id + L"\"")) {
+                Line(L"      移除 %ls", id.c_str());
+                nCam++;
+            }
+        }
+        Line(L"  [1/6] 清理相机幽灵节点: %d 个", nCam);
+
+        // 2) 清描述符失败占位节点；这一步会释放端口上的半枚举状态
+        int nBad = 0;
+        for (const auto& b : QueryDescriptorFailureNodes()) {
+            if (RunHidden(L"pnputil.exe /remove-device \"" + b.instanceId + L"\"")) {
+                Line(L"      移除 %ls", b.instanceId.c_str());
+                nBad++;
+            }
+        }
+        Line(L"  [2/6] 清理描述符失败节点: %d 个", nBad);
+        Sleep(1200);
+
+        // 3) 重扫
+        CamHealthState health = CAM_MISSING;
+        Line(L"  [3/6] 重新扫描硬件 ...");
+        if (ScanAndCheckCamera(6, health)) { Ok(L"重扫后相机已恢复（1080p 档位齐全）"); return true; }
+        if (health == CAM_UNKNOWN) {
+            Warn(L"相机已启动，但格式档位查询失败（可能被其它程序占用或权限/COM 异常）");
+            Info(L"为避免误伤 USB 链路，停止后续端口/集线器/xHCI 复位；请关闭占用相机的程序后重试");
+            return false;
+        }
+        if (health == CAM_NOT_STARTED) Warn(L"相机在位但未启动，继续下一步");
+        else if (health == CAM_DEGRADED) Warn(L"相机已出现但档位仍未恢复，继续下一步");
+
+        // 4) 端口级复位 —— v1.3 的核心新增动作
+        if (haveTarget) {
+            std::wstring detail;
+            Line(L"  [4/6] 复位 USB 端口 %lu @ %ls ...", target.port, target.hubId.c_str());
+            if (CycleUsbHubPort(target.hubId, target.port, detail)) {
+                Ok(detail.c_str());
+                Sleep(4000);
+                if (ScanAndCheckCamera(8, health)) { Ok(L"端口复位后相机已恢复（1080p 档位齐全）"); return true; }
+                if (health == CAM_UNKNOWN) {
+                    Warn(L"端口复位后相机已启动，但格式查询失败；停止后续破坏性动作");
+                    return false;
+                }
+                if (health == CAM_DEGRADED) Warn(L"相机已出现但档位仍未恢复，继续下一步");
+            } else {
+                Warn(detail.c_str());
+            }
+        } else {
+            Warn(L"  [4/6] 无法唯一定位相机所在端口，跳过端口复位（避免误伤其它 USB 设备）");
+        }
+
+        // 5) 重启相机所在根集线器
+        if (!hub.empty()) {
+            Line(L"  [5/6] 重启根集线器 %ls ...", hub.c_str());
+            if (RestartDevice(hub)) {
+                Ok(L"根集线器重启指令已下发");
+                Sleep(4000);
+                if (ScanAndCheckCamera(8, health)) { Ok(L"根集线器重启后相机已恢复"); return true; }
+                if (health == CAM_UNKNOWN) {
+                    Warn(L"根集线器重启后相机已启动，但格式查询失败；停止后续破坏性动作");
+                    return false;
+                }
+                if (health == CAM_DEGRADED) Warn(L"相机已出现但档位仍未恢复，继续下一步");
+            } else {
+                Warn(L"根集线器重启失败");
+            }
+        } else {
+            Warn(L"  [5/6] 没找到相机所在根集线器，跳过");
+        }
+
+        // 6) 只循环相机所在 xHCI；定位失败或目标不是 xHCI 才回退到全部 xHCI
+        std::vector<std::wstring> xh;
+        std::wstring ctrl = ControllerAncestor(hub);
+        if (!ctrl.empty() && IsXhciControllerId(ctrl)) xh.push_back(ctrl);
+        else xh = FindXhciControllers();
+
+        if (xh.empty()) {
+            Warn(L"  [6/6] 没找到 xHCI 控制器, 跳过最后一招");
+        } else {
+            if (!ctrl.empty() && IsXhciControllerId(ctrl))
+                Line(L"  [6/6] 循环相机所在 xHCI；该控制器上的 USB 设备会短暂断连");
+            else
+                Line(L"  [6/6] 无法唯一定位相机 xHCI，回退为循环全部控制器（各控制器上的 USB 设备会短暂断连）");
+            for (const auto& id : xh) {
+                Line(L"      循环 %ls", id.c_str());
+                bool leftDisabled = false;
+                if (!CycleXhciSafely(id, leftDisabled)) {
+                    if (leftDisabled) {
+                        Err(L"严重: xHCI 控制器未能重新启用，请立即重启电脑");
+                        Line(L"      控制器: %ls", id.c_str());
+                        return false;
+                    }
+                    Warn(L"该控制器循环失败或不是 xHCI，跳过");
+                }
+            }
+            Sleep(8000);
+            if (ScanAndCheckCamera(8, health)) { Ok(L"xHCI 重枚举后相机已恢复（1080p 档位齐全）"); return true; }
+            if (health == CAM_UNKNOWN) {
+                Warn(L"xHCI 重枚举后相机已启动，但格式查询失败；停止后续破坏性动作");
+                return false;
+            }
+            if (health == CAM_DEGRADED) Warn(L"相机已出现但档位仍未恢复");
+        }
+
+        if (round < kRounds) {
+            Info(L"本轮未完全恢复，准备下一轮 ...");
+            Sleep(3000);
         }
     }
-    Line(L"  [1/4] 清理幽灵相机节点: %d 个", nCam);
 
-    // 2) 清掉「设备描述符请求失败」占位节点
-    int nBad = 0;
-    for (const auto& id : EnumInstanceIds(L"VID_0000&PID_0002")) {
-        if (RunHidden(L"pnputil.exe /remove-device \"" + id + L"\"")) {
-            Line(L"      移除 %ls", id.c_str());
-            nBad++;
-        }
-    }
-    Line(L"  [2/4] 清理描述符失败节点: %d 个", nBad);
-    Sleep(1500);
+    if (QueryCameraHealth() == CAM_HEALTHY) return true;
 
-    // 3) 重新扫描
-    Line(L"  [3/4] 重新扫描硬件 ...");
-    RunHidden(L"pnputil.exe /scan-devices");
-    Sleep(6000);
-    if (CameraUsable()) { Ok(L"重扫后相机已回来"); return true; }
-
-    // 4) 重启相机所在根集线器
-    std::wstring hub;
-    if (FindInstance(std::wstring(kRootHubHint) + L"\\", hub)) {
-        if (RestartDevice(hub)) Ok((std::wstring(L"已重启根集线器: ") + hub).c_str());
-        else Warn(L"重启根集线器失败");
-    } else Warn(L"没找到 USB 根集线器");
-    Sleep(6000);
-    if (CameraUsable()) { Ok(L"重启集线器后相机已回来"); return true; }
-
-    // 5) 最后一招：循环 xHCI 控制器（整条 USB 链路重新枚举）
-    auto xh = FindXhciControllers();
-    if (xh.empty()) { Warn(L"没找到 xHCI 控制器, 跳过最后一招"); }
-    else {
-        Line(L"  [!]  根集线器无效, 改为循环 USB xHCI 控制器（该控制器上的 USB 设备会短暂消失约 10 秒）");
-        for (const auto& id : xh) {
-            Line(L"      循环 %ls", id.c_str());
-            SetDeviceEnabled(id, false);
-            Sleep(5000);
-            SetDeviceEnabled(id, true);
-        }
-        Sleep(10000);
-        RunHidden(L"pnputil.exe /scan-devices");
-        Sleep(5000);
-    }
-    if (CameraUsable()) return true;
-
-    // 定性：端口上又冒出「描述符请求失败」占位节点 = 设备通电有响应，但答不出 USB 描述符
-    if (!EnumInstanceIds(L"VID_0000&PID_0002").empty()) {
-        Warn(L"端口上仍有「设备描述符请求失败」节点 → 设备通电, 但答不出 USB 描述符");
-        Line(L"      这属于电气/接触层面（排线、连接器、供电），软件已无法再修。");
-        Line(L"      建议：完全关机 → 拔电源 → 长按电源键 30-60 秒 → 开机；仍无效则为硬件故障。");
+    // 定性：这里只说「软件阶梯已用尽」，不再武断判死刑
+    auto bad = QueryDescriptorFailureNodes();
+    bool anyLive = false;
+    for (const auto& b : bad) if (b.present) anyLive = true;
+    if (anyLive) {
+        Warn(L"端口上仍有在线的「设备描述符请求失败」节点 → 设备通电，但未正确返回 USB 描述符");
+        Line(L"      这不等于硬件损坏：先关闭占用相机的程序（如 ToDesk），再运行 --deep；");
+        Line(L"      仍失败再做物理断电：完全关机 → 拔电源 → 长按电源键 30-60 秒 → 插电开机。");
+        Line(L"      若多轮运行都只留下同一个描述符失败节点，再考虑排线/连接器/模组检修。");
+    } else if (!bad.empty()) {
+        Info(L"注册表里仍有历史/离线描述符节点，但当前没有在线坏节点；本轮未恢复相机");
     }
     return false;
 }
@@ -727,6 +1232,52 @@ static DripsInfo QueryDrips(int hoursBack = 24, int maxScan = 500) {
     return r;
 }
 
+// 在诊断输出后补充「描述符失败节点 / 恢复目标」的位置线索
+static void PrintPortHints() {
+    auto bad = QueryDescriptorFailureNodes();
+    if (bad.empty()) return;
+
+    int live = 0;
+    for (const auto& b : bad) if (b.present) live++;
+    SetColor(live > 0 ? C_WARN : C_DIM);
+    Line(L"  USB 描述符失败节点: 在线 %d 个 / 历史(离线) %d 个", live, (int)bad.size() - live);
+    for (size_t i = 0; i < bad.size() && i < 4; ++i) {
+        const auto& b = bad[i];
+        Line(L"    · [%ls] %ls", b.present ? L"在线" : L"历史/离线", b.instanceId.c_str());
+        if (!b.present) {
+            Line(L"      （注册表残留，不代表当前端口上仍有设备）");
+            continue;
+        }
+        if (!b.parentId.empty()) Line(L"      父设备: %ls", b.parentId.c_str());
+        if (!b.location.empty()) Line(L"      位置: %ls", b.location.c_str());
+        if (b.port != 0) {
+            Line(L"      直接端口: %lu", b.port);
+            std::wstring path;
+            if (!b.parentId.empty() && FindHubInterface(b.parentId, path))
+                Line(L"      端口复位接口: 已找到");
+            else
+                Line(L"      端口复位接口: 未找到（将回退到根集线器/xHCI 重启）");
+        }
+    }
+
+    PortTarget target;
+    if (FindRecoveryTarget(target)) {
+        Line(L"  恢复目标端口: %lu @ %ls", target.port, target.hubId.c_str());
+        std::wstring path;
+        if (FindHubInterface(target.hubId, path)) Line(L"  目标端口复位接口: 已找到");
+    } else {
+        Line(L"  恢复目标端口: 无法唯一确定（为避免误伤其它 USB 设备，将跳过端口复位）");
+    }
+    std::wstring hub = FindRootHubForRecovery();
+    if (!hub.empty()) {
+        Line(L"  恢复目标根集线器: %ls", hub.c_str());
+        std::wstring ctrl = ControllerAncestor(hub);
+        if (!ctrl.empty() && IsXhciControllerId(ctrl)) Line(L"  恢复目标 xHCI: %ls", ctrl.c_str());
+        else Line(L"  恢复目标 xHCI: 无法唯一定位（必要时回退到全部控制器）");
+    }
+    SetColor(C_DEF);
+}
+
 // ---------------- 帮助 ----------------
 static void PrintHelp() {
     SetColor(C_HEAD);
@@ -738,7 +1289,7 @@ static void PrintHelp() {
     Line(L"    CamFix.exe --diag       只诊断, 免管理员");
     Line(L"    CamFix.exe --status     单行状态输出(供脚本/自启动判断)");
     Line(L"    CamFix.exe --recover    只重启相机设备(恢复画质)");
-    Line(L"    CamFix.exe --deep       强制深度修复: 清幽灵节点 + 重扫 + 根集线器 + xHCI 循环");
+    Line(L"    CamFix.exe --deep       强制深度修复 v1.3: 清节点 + USB 端口复位 + 根集线器 + 定向 xHCI，3 轮重试");
     Line(L"    CamFix.exe --repair     完整修复: 备份 + 设备级参数 + 全局 hub 开关 + 电源计划 + 重启");
     Line(L"    CamFix.exe --restore    回滚到最近一次 backup\\*.reg");
     Line(L"    CamFix.exe --auto       静默自检(供开机自启): 写日志, 异常才弹窗");
@@ -746,6 +1297,7 @@ static void PrintHelp() {
     Line(L"    CamFix.exe --no-pause   结束不等待按键");
     Line(L"");
     Line(L"  诊断项: 相机在场/已启动 · 格式档位(判「模糊」降级) · USB 选择性暂停 · 全局 hub 开关 · DRIPS 事件");
+    Line(L"          描述符失败节点/端口位置（新版可直接 power-cycle 对应 USB 端口）");
     Line(L"");
     Line(L"  日志: 与本程序同目录的 CamFix.log (超过 256 KB 自动轮转为 .old)");
     Line(L"");
@@ -756,11 +1308,14 @@ static int PrintStatusLine() {
     Diag d = RunDiag(true);
     DripsInfo dr = QueryDrips();
     int overall = (d.camPresent && d.camStarted && d.fmt.count >= 5 && d.fmt.has1080 && d.hubSwitchOk == 2) ? 1 : 0;
-    wchar_t b[512];
-    _snwprintf(b, 511, L"OK=%d|cam=%d|started=%d|fmt=%d|1080p=%d|selsuspend=%ls|hub=%d|drips196=%d|drips205=%d",
+    auto bad = QueryDescriptorFailureNodes();
+    DWORD port = 0;
+    for (const auto& n : bad) if (n.port != 0) { port = n.port; break; }
+    wchar_t b[640];
+    _snwprintf(b, 639, L"OK=%d|cam=%d|started=%d|fmt=%d|1080p=%d|selsuspend=%ls|hub=%d|drips196=%d|drips205=%d|badnode=%zu|port=%lu",
                overall, d.camPresent ? 1 : 0, d.camStarted ? 1 : 0, d.fmt.count, d.fmt.has1080 ? 1 : 0,
                d.selSuspendKnown ? (d.selSuspend == 0 ? L"off" : L"on") : L"?",
-               d.hubSwitchOk, dr.c196, dr.c205);
+               d.hubSwitchOk, dr.c196, dr.c205, bad.size(), port);
     Line(b);
     return 0;
 }
@@ -775,6 +1330,7 @@ static int RunAuto() {
     }
 
     PrintDiag(d);                                  // 输出同时写入 CamFix.log
+    PrintPortHints();
     if (healed) Line(L"  [自愈] USB 选择性暂停被复位, 已自动改回「已禁用」");
 
     DripsInfo dr = QueryDrips();
@@ -859,7 +1415,7 @@ int wmain(int argc, wchar_t** argv) {
     if (autoMode) g_noPause = true;
 
     if (showVer) {
-        Line(L"CamFix 1.2.1  (C++17 / Win32, MinGW-w64 build)");
+        Line(L"CamFix 1.3.0  (C++17 / Win32, MinGW-w64 build)");
         return 0;
     }
     if (showHelp) {
@@ -904,6 +1460,7 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     PrintDiag(d);
+    PrintPortHints();
 
     // ---- DRIPS 事件: 回答"系统还在删我的相机吗" ----
     DripsInfo dr = QueryDrips();
@@ -958,6 +1515,7 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     int actions = 0;
+    bool deepRan = false;
 
     // ---- 恢复: 相机缺失或降级 就重启设备 ----
     bool degraded = d.camPresent && d.fmt.count >= 0 && (d.fmt.count < 5 || !d.fmt.has1080);
@@ -988,7 +1546,8 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         if (missing || doDeep) {
-            // 相机完全不在场 —— 走深度修复阶梯（清幽灵节点 / 重扫 / 根集线器 / xHCI）
+            // 相机完全不在场 —— 走深度修复阶梯（清幽灵节点 / 重扫 / 端口 / 根集线器 / xHCI）
+            deepRan = true;
             DeepRepairLadder();
             actions++;
         } else {
@@ -1004,9 +1563,20 @@ int wmain(int argc, wchar_t** argv) {
             Warn(L"没找到相机复合设备(设备可能完全不在场)");
         }
 
-        // 全局兜底: 重启相机所在根集线器
+        // 全局兜底: 重启相机所在根集线器（优先使用相机自己的设备链定位）
         std::wstring hub;
-        if (FindInstance(std::wstring(kRootHubHint) + L"\\", hub)) {
+        PortTarget rt;
+        if (FindRecoveryTarget(rt)) hub = rt.hubId;
+        if (hub.empty()) {
+            for (const auto& c : EnumCameras()) {
+                DEVINST dev = 0;
+                if (FindDeviceNode(c.instanceId, dev)) {
+                    hub = RootHubAncestor(dev);
+                    if (!hub.empty()) break;
+                }
+            }
+        }
+        if (!hub.empty()) {
             if (RestartDevice(hub)) {
                 Ok((std::wstring(L"已重启根集线器: ") + hub).c_str());
                 actions++;
@@ -1034,13 +1604,17 @@ int wmain(int argc, wchar_t** argv) {
         bool stillBad = !d2.camPresent ||
                         (d2.fmt.count >= 0 && (d2.fmt.count < 5 || !d2.fmt.has1080));
         if (stillBad) {
-            Line(L"  首次重启未恢复, 再试一次...");
-            std::wstring comp2;
-            if (FindInstance(std::wstring(kCamIdParent) + L"\\", comp2)) RestartDevice(comp2);
-            std::wstring hub2;
-            if (FindInstance(std::wstring(kRootHubHint) + L"\\", hub2)) RestartDevice(hub2);
-            Sleep(5000);
-            d2 = RunDiag(true);
+            if (deepRan) {
+                Info(L"深度修复阶梯已执行完，按实际结果复验，不再重复整轮动作");
+            } else {
+                Line(L"  首次重启未恢复, 再试一次（只重启相机复合设备与目标根集线器）...");
+                std::wstring comp2;
+                if (FindInstance(std::wstring(kCamIdParent) + L"\\", comp2)) RestartDevice(comp2);
+                PortTarget rt2;
+                if (FindRecoveryTarget(rt2)) RestartDevice(rt2.hubId);
+                Sleep(5000);
+                d2 = RunDiag(true);
+            }
         }
         PrintDiag(d2, false);
     }
@@ -1049,18 +1623,27 @@ int wmain(int argc, wchar_t** argv) {
     if (d2.camPresent && d2.camStarted && d2.fmt.count >= 5 && d2.fmt.has1080) {
         SetColor(C_OK);
         Line(L"  >>> 结果: 相机正常且画面清晰(1080p 档位齐全)");
+    } else if (d2.camPresent && d2.camStarted && d2.fmt.count < 0) {
+        SetColor(C_WARN);
+        Line(L"  >>> 结果: 设备在位，但格式档位检测失败（可能被其它程序占用或权限/COM 异常）");
+        Line(L"      未能确认是否已恢复；请关闭 ToDesk/相机应用后重跑 CamFix.exe --diag");
     } else if (d2.camPresent && d2.camStarted) {
         SetColor(C_WARN);
         Line(L"  >>> 结果: 设备在位, 但档位仍不齐全 —— 建议完全关机再开机");
     } else {
         SetColor(C_ERR);
-        Line(L"  >>> 结果: 相机仍未就绪（清节点/重扫/根集线器/xHCI 全部无效）");
-        Line(L"      最后一步（物理操作，不改任何设置）：");
-        Line(L"      完全关机 → 拔掉电源适配器 → 长按电源键 30-60 秒 → 插电开机");
+        if (deepRan)
+            Line(L"  >>> 结果: 深度恢复阶梯已执行 3 轮，相机仍未就绪");
+        else
+            Line(L"  >>> 结果: 本轮软件恢复未成功");
+        Line(L"      这不等于硬件损坏。建议按顺序再试：");
+        Line(L"      1) 完全退出 ToDesk 等可能占用相机的程序，再运行 CamFix.exe --deep");
+        Line(L"      2) 完全关机 → 拔掉电源适配器 → 长按电源键 30-60 秒 → 插电开机");
+        Line(L"      3) 仍只留下同一个「描述符请求失败」节点，再考虑排线/连接器/模组检修");
     }
     SetColor(C_DEF);
     Line(L"");
-    Line(L"  提示: 相机掉了就双击本程序, 它会自动跑到恢复为止。");
+    Line(L"  提示: 相机掉了就双击本程序，它会自动执行诊断 + 最多 3 轮深度恢复。");
     Line(L"");
     Pause();
     return 0;
